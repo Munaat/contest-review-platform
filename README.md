@@ -101,6 +101,22 @@ TEST_POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5433/postgres
 `YC_SA_ID`, `YC_CONTAINER_NAME`, необязательный `ENV_POSTGRES_URL` (без него problem-service
 хранит данные в памяти).
 
+## Наблюдаемость (ПР10)
+
+Выбраны две технологии из трёх: метрики (Prometheus + Grafana) и трассировка
+(OpenTelemetry + Jaeger). Подключены в problem-service и review-service, модуль
+`app/observability.py` одинаковый и переносится в другие сервисы без изменений.
+
+| Адрес | Что там |
+|---|---|
+| http://localhost:3000 | Grafana, дашборд «Платформа соревнований — наблюдаемость» (RED + доменные метрики) |
+| http://localhost:9090 | Prometheus, цели опроса: Status → Targets |
+| http://localhost:16686 | Jaeger, трассы problem-service и review-service |
+| http://localhost:8003/metrics, :8006/metrics | метрики сервисов в формате Prometheus |
+
+Трассировка включается переменной `OTEL_EXPORTER_OTLP_ENDPOINT` (в docker-compose — `http://jaeger:4318`);
+без неё сервисы работают как раньше. В строках журнала есть `trace_id`, по нему трасса ищется в Jaeger.
+
 ## Структура сервиса (review-service)
 
 ```

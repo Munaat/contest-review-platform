@@ -6,6 +6,7 @@
 смешанные запросы, в том числе ошибочные (404, 422), чтобы на панели Errors
 было что показать. Нужен только httpx: pip install httpx
 """
+import os
 import random
 import subprocess
 import sys
@@ -39,7 +40,8 @@ wait_ready()
 demo = Path(__file__).with_name("demo.py")
 for i in range(1, RUNS + 1):
     print(f"== прогон demo.py {i}/{RUNS}")
-    subprocess.run([sys.executable, str(demo)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([sys.executable, str(demo)], check=True, stdout=subprocess.DEVNULL,
+                   env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 print("== смешанные запросы в течение 60 с")
 problems = [p["id"] for p in http.get(PROBLEM + "/api/problems", params={"count": 50}).json()["items"]]

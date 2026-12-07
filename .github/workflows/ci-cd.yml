@@ -1,0 +1,243 @@
+# ПР9. CI/CD платформы онлайн-соревнований.
+#
+#   discover ─► test (×8) ─► build (×8) ─┬─► deliver-dockerhub   review-service  → Docker Hub
+#                                         └─► push-yc ─► deploy-yc problem-service → Yandex Serverless Containers
+#
+# CI (test, build) выполняется для всех сервисов на каждый push и pull request.
+# CD (deliver-*, push-yc, deploy-yc) — только для ветки main.
+#
+# Секреты репозитория (Settings → Secrets and variables → Actions):
+#   DOCKER_USERNAME, DOCKER_PASSWORD          — Docker Hub (пароль — access token)
+#   YC_KEYS                                   — авторизованный ключ сервисного аккаунта sa-cicd (JSON целиком)
+#   YC_REGISTRY_ID                            — id реестра ikbo-64-23 в Container Registry
+#   YC_FOLDER_ID, YC_SA_ID, YC_CONTAINER_NAME — каталог, сервисный аккаунт, имя бессерверного контейнера
+#   ENV_POSTGRES_URL                          — необязательный: БД problem-service; пусто → хранение в памяти
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # развёртывание в main не прерываем
+
+env:
+  PYTHON_VERSION: "3.12"
+  DOCKERHUB_SERVICE: review-service            # задание 2: доставка в Docker Hub
+  DOCKERHUB_IMAGE: contest-review-service
+  YC_SERVICE: problem-service                  # задание 3: развёртывание в Яндекс.Облаке
+  YC_IMAGE: erashov-problem-service            # реестр общий для группы, поэтому с фамилией
+
+jobs:
+  discover:
+    name: Список сервисов
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.list.outputs.services }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: list
+        name: Найти каталоги services/*
+        run: |
+          services=$(find services -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | jq -R . | jq -cs .)
+          echo "services=$services" >> "$GITHUB_OUTPUT"
+          echo "Сервисы: $services"
+
+  test:
+    name: Тесты · ${{ matrix.service }}
+    needs: discover
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
+    services:
+      postgres:                                # для интеграционных тестов репозиториев
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: services/${{ matrix.service }}/requirements*.txt
+
+      - name: Установить зависимости
+        run: |
+          if [ -f requirements-dev.txt ]; then
+            pip install -r requirements-dev.txt
+          else
+            pip install -r requirements.txt pytest pytest-asyncio
+          fi
+
+      - name: Проверить импорт приложения
+        run: python -c "import app.main"
+
+      - name: Модульные и компонентные тесты
+        if: hashFiles(format('services/{0}/tests/**/*.py', matrix.service)) != ''
+        run: python -m pytest tests --ignore=tests/integration -v --junitxml=reports/unit.xml
+
+      - name: Интеграционные тесты (PostgreSQL)
+        if: hashFiles(format('services/{0}/tests/integration/*.py', matrix.service)) != ''
+        env:
+          TEST_POSTGRES_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/postgres
+        run: python -m pytest tests/integration -v --junitxml=reports/integration.xml
+
+      - name: Сохранить отчёты тестов
+        if: always() && hashFiles(format('services/{0}/reports/*.xml', matrix.service)) != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-${{ matrix.service }}
+          path: services/${{ matrix.service }}/reports/
+          retention-days: 7
+
+  build:
+    name: Образ · ${{ matrix.service }}
+    needs: [discover, test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.discover.outputs.services) }}
+    env:
+      IMAGE: ${{ matrix.service }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Собрать Docker-образ
+        run: docker build --tag "$IMAGE" "services/${{ matrix.service }}"
+
+      - name: Проверить запуск контейнера
+        run: |
+          docker run -d --name smoke -p 8000:8000 "$IMAGE"
+          for _ in $(seq 1 30); do
+            if curl -fs http://localhost:8000/openapi.json > /dev/null; then
+              echo "Сервис отвечает"; docker rm -f smoke > /dev/null; exit 0
+            fi
+            sleep 1
+          done
+          docker logs smoke
+          exit 1
+
+      - name: Сохранить образ в файл
+        if: matrix.service == env.DOCKERHUB_SERVICE || matrix.service == env.YC_SERVICE
+        run: docker save "$IMAGE" | gzip > "${{ matrix.service }}.tar.gz"
+
+      - name: Передать образ следующим работам
+        if: matrix.service == env.DOCKERHUB_SERVICE || matrix.service == env.YC_SERVICE
+        uses: actions/upload-artifact@v6
+        with:
+          name: image-${{ matrix.service }}
+          path: ${{ matrix.service }}.tar.gz
+          retention-days: 1
+
+  deliver-dockerhub:
+    name: Доставка review-service в Docker Hub
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: dockerhub
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: image-${{ env.DOCKERHUB_SERVICE }}
+
+      - name: Загрузить образ
+        run: gunzip -c "$DOCKERHUB_SERVICE.tar.gz" | docker load
+
+      - name: Войти в Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Отправить образ
+        env:
+          REPOSITORY: ${{ secrets.DOCKER_USERNAME }}/${{ env.DOCKERHUB_IMAGE }}
+        run: |
+          docker tag "$DOCKERHUB_SERVICE:$GITHUB_SHA" "$REPOSITORY:$GITHUB_SHA"
+          docker tag "$DOCKERHUB_SERVICE:$GITHUB_SHA" "$REPOSITORY:latest"
+          docker push --all-tags "$REPOSITORY"
+          echo "### review-service: образ $DOCKERHUB_IMAGE:$GITHUB_SHA и :latest отправлены в Docker Hub" >> "$GITHUB_STEP_SUMMARY"
+
+  push-yc:
+    name: Доставка problem-service в Container Registry
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: image-${{ env.YC_SERVICE }}
+
+      - name: Загрузить образ
+        run: gunzip -c "$YC_SERVICE.tar.gz" | docker load
+
+      - name: Войти в Yandex Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: cr.yandex
+          username: json_key
+          password: ${{ secrets.YC_KEYS }}
+
+      - name: Отправить образ
+        env:
+          REPOSITORY: cr.yandex/${{ secrets.YC_REGISTRY_ID }}/${{ env.YC_IMAGE }}
+        run: |
+          docker tag "$YC_SERVICE:$GITHUB_SHA" "$REPOSITORY:$GITHUB_SHA"
+          docker tag "$YC_SERVICE:$GITHUB_SHA" "$REPOSITORY:latest"
+          docker push --all-tags "$REPOSITORY"
+
+  deploy-yc:
+    name: Развёртывание problem-service в Serverless Containers
+    needs: push-yc
+    runs-on: ubuntu-latest
+    environment:
+      name: yandex-cloud
+      url: https://${{ steps.deploy.outputs.id }}.containers.yandexcloud.net/docs
+    steps:
+      - id: deploy
+        name: Создать ревизию бессерверного контейнера
+        uses: yc-actions/yc-sls-container-deploy@v5
+        with:
+          yc-sa-json-credentials: ${{ secrets.YC_KEYS }}
+          container-name: ${{ secrets.YC_CONTAINER_NAME }}
+          folder-id: ${{ secrets.YC_FOLDER_ID }}
+          # ревизия ссылается на образ конкретного коммита, а не на latest
+          revision-image-url: cr.yandex/${{ secrets.YC_REGISTRY_ID }}/${{ env.YC_IMAGE }}:${{ github.sha }}
+          revision-service-account-id: ${{ secrets.YC_SA_ID }}
+          revision-cores: 1
+          revision-core-fraction: 20
+          revision-memory: 256Mb
+          revision-concurrency: 4
+          revision-execution-timeout: 30
+          revision-env: |
+            POSTGRES_URL=${{ secrets.ENV_POSTGRES_URL }}
+
+      - name: Записать адрес контейнера
+        run: |
+          {
+            echo "### problem-service развёрнут"
+            echo ""
+            echo "- контейнер: \`${{ steps.deploy.outputs.id }}\`"
+            echo "- ревизия: \`${{ steps.deploy.outputs.rev }}\`"
+            echo "- образ: \`$YC_IMAGE:$GITHUB_SHA\`"
+            echo "- Swagger: https://${{ steps.deploy.outputs.id }}.containers.yandexcloud.net/docs"
+          } >> "$GITHUB_STEP_SUMMARY"

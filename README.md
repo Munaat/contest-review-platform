@@ -84,6 +84,23 @@ pytest tests/unit                   # модульные: без БД и бро�
 TEST_POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5433/postgres pytest tests/integration
 ```
 
+## CI/CD
+
+Конвейер `.github/workflows/ci-cd.yml` (GitHub Actions):
+
+| Работа | Когда | Что делает |
+|---|---|---|
+| discover | всегда | список каталогов `services/*` для матрицы |
+| test (×8) | всегда | установка зависимостей, проверка импорта, модульные/компонентные и интеграционные тесты (PostgreSQL 16 как service container) |
+| build (×8) | после test | сборка Docker-образа и проверка запуска контейнера |
+| deliver-dockerhub | push в main | review-service → Docker Hub (`<логин>/contest-review-service`, теги `latest` и SHA коммита) |
+| push-yc → deploy-yc | push в main | problem-service → Yandex Container Registry → новая ревизия Serverless Container |
+
+Секреты репозитория: `DOCKER_USERNAME`, `DOCKER_PASSWORD` (access token Docker Hub),
+`YC_KEYS` (авторизованный ключ сервисного аккаунта, JSON), `YC_REGISTRY_ID`, `YC_FOLDER_ID`,
+`YC_SA_ID`, `YC_CONTAINER_NAME`, необязательный `ENV_POSTGRES_URL` (без него problem-service
+хранит данные в памяти).
+
 ## Структура сервиса (review-service)
 
 ```

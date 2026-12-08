@@ -116,6 +116,8 @@ TEST_POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5433/postgres
 
 Трассировка включается переменной `OTEL_EXPORTER_OTLP_ENDPOINT` (в docker-compose — `http://jaeger:4318`);
 без неё сервисы работают как раньше. В строках журнала есть `trace_id`, по нему трасса ищется в Jaeger.
+Трассы смотрятся в веб-интерфейсе Jaeger: встроенный в Grafana источник Jaeger обращается к старому
+HTTP API, которого в Jaeger 2.22 нет, поэтому в Grafana подключён только Prometheus.
 
 ## Структура сервиса (review-service)
 

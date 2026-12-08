@@ -10,8 +10,5 @@ datasources:
     jsonData:
       timeInterval: 5s
 
-  - name: Jaeger
-    uid: jaeger
-    type: jaeger
-    access: proxy
-    url: http://jaeger:16686
+# Трассы смотрим в веб-интерфейсе Jaeger (http://localhost:16686). Источник Jaeger в Grafana
+# не подключаем: он обращается к старому HTTP API (/api/services), которого в Jaeger 2.22 нет.

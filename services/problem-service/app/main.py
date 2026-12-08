@@ -8,11 +8,13 @@ from fastapi.responses import JSONResponse
 from app.api import router
 from app.db import create_schema, make_engine, make_sessions
 from app.domain import DomainError, InvalidInput, NotFound
+from app.observability import instrument_engine, setup_metrics, setup_tracing, skip_telemetry
 from app.repositories import ConcurrencyError, InMemoryProblemRepository, SqlProblemRepository
 from app.service import ProblemService
 from app.settings import settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+setup_tracing("problem-service")  # до создания приложения, как в методических указаниях
 
 
 def create_app(service: ProblemService | None = None) -> FastAPI:
@@ -23,6 +25,7 @@ def create_app(service: ProblemService | None = None) -> FastAPI:
             app.state.service = service
         elif settings.postgres_url:
             engine = make_engine(settings.postgres_url)
+            instrument_engine(engine)
             await create_schema(engine)
             app.state.service = ProblemService(SqlProblemRepository(make_sessions(engine)))
         else:
@@ -32,8 +35,10 @@ def create_app(service: ProblemService | None = None) -> FastAPI:
             await engine.dispose()
 
     app = FastAPI(title="Problem Service", version="1.0.0",
-                  description="Задачи соревнований и критерии оценивания", lifespan=lifespan)
+                  description="Задачи соревнований и критерии оценивания", lifespan=lifespan,
+                  telemetry={"exclude": skip_telemetry})
     app.include_router(router)
+    setup_metrics(app)
 
     @app.exception_handler(NotFound)
     async def not_found(_: Request, exc: NotFound):

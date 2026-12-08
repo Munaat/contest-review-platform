@@ -17,6 +17,7 @@ from typing import Awaitable, Callable
 
 import aio_pika
 from aio_pika.abc import AbstractIncomingMessage
+from prometheus_client import Counter
 
 log = logging.getLogger("messaging")
 
@@ -24,6 +25,9 @@ DLX = "dead.letters"
 MAX_ATTEMPTS = 3
 
 Handler = Callable[[dict], Awaitable[None]]
+
+# ПР10: результат обработки входящих сообщений (ok | retry | dead) по очередям
+MESSAGES = Counter("rabbitmq_messages_total", "Обработанные сообщения RabbitMQ", ["queue", "result"])
 
 
 def envelope(event_type: str, source: str, payload: dict) -> dict:
@@ -135,6 +139,7 @@ class Broker:
             except Exception:
                 log.exception("failed to handle message from %s (attempt %s)", queue_name, attempt)
                 if attempt < MAX_ATTEMPTS:
+                    MESSAGES.labels(queue_name, "retry").inc()
                     # повторная попытка: копия сообщения в конец своей очереди
                     await self._channel.default_exchange.publish(
                         aio_pika.Message(
@@ -148,8 +153,10 @@ class Broker:
                     )
                     await message.ack()
                 else:
+                    MESSAGES.labels(queue_name, "dead").inc()
                     await message.nack(requeue=False)  # -> dead.letters -> <queue>.dlq
                 return
+            MESSAGES.labels(queue_name, "ok").inc()
             await message.ack()
 
         await queue.consume(on_message)

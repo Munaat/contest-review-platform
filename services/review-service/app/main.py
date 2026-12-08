@@ -11,12 +11,14 @@ from app.consumers import start_consumers
 from app.db import create_schema, make_engine, make_sessions
 from app.domain import DomainError, Forbidden, InvalidInput, NotFound
 from app.messaging import Broker, NullBroker
+from app.observability import instrument_engine, setup_metrics, setup_tracing, skip_telemetry
 from app.repositories import (ConcurrencyError, DuplicateError, InMemoryAppealRepository,
                               InMemoryWorkRepository, SqlAppealRepository, SqlWorkRepository)
 from app.service import ReviewService
 from app.settings import settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+setup_tracing("review-service")  # до создания приложения, как в методических указаниях
 
 
 def build_service(broker) -> tuple[ReviewService, object]:
@@ -43,6 +45,7 @@ def create_app(service: ReviewService | None = None) -> FastAPI:
             broker = Broker(settings.amqp_url, "review") if settings.amqp_url else NullBroker("review")
             app.state.service, engine = build_service(broker)
             if engine is not None:
+                instrument_engine(engine)
                 await create_schema(engine)
             await broker.connect()
             await start_consumers(broker, app.state.service)
@@ -54,8 +57,9 @@ def create_app(service: ReviewService | None = None) -> FastAPI:
 
     app = FastAPI(title="Review Service", version="1.0.0",
                   description="Экспертная проверка решений: назначения, оценки, арбитраж, апелляции",
-                  lifespan=lifespan)
+                  lifespan=lifespan, telemetry={"exclude": skip_telemetry})
     app.include_router(router)
+    setup_metrics(app)
 
     def handler(code: int):
         async def handle(_: Request, exc: Exception):

@@ -9,6 +9,9 @@ import logging
 import uuid
 from datetime import timedelta
 
+from opentelemetry import trace
+
+from app import metrics
 from app.clients import ContestClient, ProblemClient
 from app.domain import (Appeal, Approved, Assigned, DiscrepancyFound, InvalidInput, Role, Work,
                         WorkStatus, utcnow)
@@ -49,6 +52,8 @@ class ReviewService:
             await self.works.add(work)
         except DuplicateError:
             return None
+        metrics.WORKS_STARTED.inc()
+        _annotate(work)
         await self._dispatch(work, events)
         return work
 
@@ -60,6 +65,8 @@ class ReviewService:
         if not changed:
             return
         await self.works.save(work)
+        metrics.ASSIGNMENTS_EXPIRED.inc()
+        _annotate(work)
         log.info("assignment %s of work %s expired", timer["assignment_id"], work.id)
         await self._dispatch(work, events)
 
@@ -79,6 +86,10 @@ class ReviewService:
                 raise InvalidInput(f"points for criterion {criterion_id} must be from 0 to {limit}")
         events = work.grade(reviewer_id, sum(given.values()), problem.max_score, comment, utcnow())
         await self.works.save(work)
+        metrics.GRADES.inc()
+        _annotate(work)
+        log.info("work %s graded by %s: %s/%s", work.id, reviewer_id, sum(given.values()),
+                 problem.max_score)
         await self._dispatch(work, events)
         return work
 
@@ -98,6 +109,7 @@ class ReviewService:
         work = await self.works.get(work_id)
         appeal = Appeal.file(work, participant_id, reason, utcnow())
         await self.appeals.add(appeal)
+        metrics.APPEALS.labels("filed").inc()
         return appeal
 
     async def resolve_appeal(self, appeal_id: uuid.UUID, arbiter_id: uuid.UUID, new_score: int,
@@ -107,6 +119,7 @@ class ReviewService:
         appeal.resolve(work, arbiter_id, new_score, comment, utcnow())
         await self.works.save(work)
         await self.appeals.save(appeal)
+        metrics.APPEALS.labels("resolved").inc()
         await self.broker.publish("grade.revised", {
             "appeal_id": appeal.id, "work_id": work.id, "contest_id": work.contest_id,
             "problem_id": work.problem_id, "participant_id": work.participant_id,
@@ -120,6 +133,7 @@ class ReviewService:
         for ev in events:
             if isinstance(ev, Assigned):
                 a = ev.assignment
+                metrics.ASSIGNMENTS.labels(a.role.value).inc()
                 await self.broker.publish("review.assigned", {
                     "work_id": work.id, "assignment_id": a.id, "judge_id": a.reviewer_id,
                     "role": a.role.value, "submission_id": work.submission_id,
@@ -133,8 +147,10 @@ class ReviewService:
                          "attempt": a.attempt},
                         expiration_ms=int(self.deadline.total_seconds() * 1000))
             elif isinstance(ev, DiscrepancyFound):
+                metrics.DISCREPANCIES.inc()
                 log.info("work %s: discrepancy %s, escalated to arbiter", work.id, ev.scores)
             elif isinstance(ev, Approved):
+                metrics.APPROVED.labels(work.approved_by.value).inc()
                 await self.broker.publish("grade.approved", {
                     "work_id": work.id, "submission_id": work.submission_id,
                     "contest_id": work.contest_id, "problem_id": work.problem_id,
@@ -142,3 +158,11 @@ class ReviewService:
                     "max_score": work.max_score, "comment": work.comment,
                     "approved_by": work.approved_by.value, "approved_at": work.approved_at,
                 })
+
+
+def _annotate(work: Work) -> None:
+    """Атрибуты работы в текущем спане: по ним трассу ищут в Jaeger (Tags: review.work_id=...)."""
+    span = trace.get_current_span()
+    span.set_attribute("review.work_id", str(work.id))
+    span.set_attribute("review.submission_id", str(work.submission_id))
+    span.set_attribute("review.status", work.status.value)

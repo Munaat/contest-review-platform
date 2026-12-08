@@ -1,0 +1,19 @@
+# ПР10: Prometheus опрашивает сервисы по модели pull, адрес — GET /metrics
+global:
+  scrape_interval: 5s       # чаще, чем 15 с по умолчанию: графики на демонстрации живее
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: problem-service
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["problem-service:8000"]
+
+  - job_name: review-service
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["review-service:8000"]
+
+  - job_name: jaeger          # собственные метрики Jaeger: сколько спанов принято
+    static_configs:
+      - targets: ["jaeger:8888"]
